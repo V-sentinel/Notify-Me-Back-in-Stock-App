@@ -1,5 +1,6 @@
 const express = require('express');
 const cron = require('node-cron');
+const nodemailer = require('nodemailer');
 
 const app = express();
 app.use(express.json());
@@ -7,7 +8,68 @@ app.use(express.json());
 const SHOPIFY_SHOP = process.env.SHOPIFY_SHOP;
 const SHOPIFY_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
 const APP_SECRET = process.env.APP_SECRET;
-const FLOW_TRIGGER_HANDLE = 'back_in_stock_notification';
+const GMAIL_USER = process.env.GMAIL_USER;
+const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD;
+
+// ─── Email Transporter ────────────────────────────────────────────────────────
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: GMAIL_USER,
+    pass: GMAIL_APP_PASSWORD
+  }
+});
+
+// ─── Send Back In Stock Email ─────────────────────────────────────────────────
+async function sendRestockEmail({ email, productTitle, variantTitle, productUrl, imageUrl }) {
+  const mailOptions = {
+    from: `"The Baking Tools" <${GMAIL_USER}>`,
+    to: email,
+    subject: `🎉 ${productTitle} is back in stock!`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        
+        <h1 style="color: #333; font-size: 24px;">Good news!</h1>
+        
+        <p style="color: #555; font-size: 16px;">
+          An item you requested is back in stock and ready to order.
+        </p>
+
+        ${imageUrl ? `
+          <img src="${imageUrl}" alt="${productTitle}" 
+            style="width: 100%; max-width: 400px; border-radius: 8px; margin: 20px 0;" />
+        ` : ''}
+
+        <h2 style="color: #333;">${productTitle}</h2>
+        ${variantTitle && variantTitle !== 'Default Title' 
+          ? `<p style="color: #777; font-size: 14px;">Variant: ${variantTitle}</p>` 
+          : ''}
+
+        <p style="color: #e44; font-weight: bold; font-size: 14px;">
+          ⚡ Hurry — stock is limited!
+        </p>
+
+        <a href="${productUrl}" 
+          style="display: inline-block; background: #000; color: #fff; 
+                 padding: 14px 32px; text-decoration: none; border-radius: 4px; 
+                 font-weight: bold; font-size: 16px; margin: 20px 0;">
+          Shop Now →
+        </a>
+
+        <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;" />
+        
+        <p style="color: #aaa; font-size: 12px;">
+          You received this email because you signed up for a back-in-stock 
+          notification on <a href="https://${SHOPIFY_SHOP}">thebakingtools.com</a>.
+        </p>
+
+      </div>
+    `
+  };
+
+  await transporter.sendMail(mailOptions);
+  console.log(`📧 Email sent to ${email}`);
+}
 
 // ─── Shopify GraphQL Helper ───────────────────────────────────────────────────
 async function shopifyQuery(query, variables = {}) {
@@ -24,7 +86,7 @@ async function shopifyQuery(query, variables = {}) {
   return json;
 }
 
-// ─── Get All Waiting Customers (paginated) ────────────────────────────────────
+// ─── Get All Waiting Customers ────────────────────────────────────────────────
 async function getAllWaitingCustomers() {
   let customers = [];
   let cursor = null;
@@ -55,7 +117,7 @@ async function getAllWaitingCustomers() {
   return customers;
 }
 
-// ─── Check If Variant Is In Stock ─────────────────────────────────────────────
+// ─── Check Variant Stock ──────────────────────────────────────────────────────
 async function checkVariantStock(variantGid) {
   const data = await shopifyQuery(`
     query checkStock($id: ID!) {
@@ -71,7 +133,7 @@ async function checkVariantStock(variantGid) {
   return variant.availableForSale && variant.inventoryQuantity > 0;
 }
 
-// ─── Get Variant + Product Details ───────────────────────────────────────────
+// ─── Get Variant Details ──────────────────────────────────────────────────────
 async function getVariantDetails(variantGid) {
   const data = await shopifyQuery(`
     query getDetails($id: ID!) {
@@ -95,24 +157,6 @@ async function getVariantDetails(variantGid) {
   };
 }
 
-// ─── Fire Shopify Flow Trigger ────────────────────────────────────────────────
-async function fireFlowTrigger(payload) {
-  const data = await shopifyQuery(`
-    mutation flowTrigger($handle: String!, $payload: JSON!) {
-      flowTriggerReceive(handle: $handle, payload: $payload) {
-        userErrors { field message }
-      }
-    }
-  `, {
-    handle: FLOW_TRIGGER_HANDLE,
-    payload: JSON.stringify(payload)
-  });
-
-  const errors = data.data?.flowTriggerReceive?.userErrors;
-  if (errors?.length) console.error('Flow trigger errors:', errors);
-  else console.log(`🚀 Flow triggered for ${payload.customer_email}`);
-}
-
 // ─── Update Customer Metafield ────────────────────────────────────────────────
 async function updateCustomerMetafield(customerId, metafieldId, newList) {
   await shopifyQuery(`
@@ -131,10 +175,9 @@ async function updateCustomerMetafield(customerId, metafieldId, newList) {
       }]
     }
   });
-  console.log(`📝 Metafield updated for customer ${customerId}`);
 }
 
-// ─── Remove Tag From Customer ─────────────────────────────────────────────────
+// ─── Remove Tag ───────────────────────────────────────────────────────────────
 async function removeCustomerTag(customerId, currentTags) {
   const newTags = currentTags.filter(t => t !== 'back-in-stock-waiting');
   await shopifyQuery(`
@@ -144,7 +187,6 @@ async function removeCustomerTag(customerId, currentTags) {
       }
     }
   `, { input: { id: customerId, tags: newTags } });
-  console.log(`🏷️ Tag removed from customer ${customerId}`);
 }
 
 // ─── Main Poll Function ───────────────────────────────────────────────────────
@@ -152,7 +194,7 @@ async function runPoll() {
   console.log('\n🔄 Starting back-in-stock poll...');
 
   const customers = await getAllWaitingCustomers();
-  console.log(`👥 Found ${customers.length} waiting customers`);
+  console.log(`👥 ${customers.length} waiting customers found`);
 
   for (const customer of customers) {
     if (!customer.metafield?.value) continue;
@@ -161,7 +203,7 @@ async function runPoll() {
     let updatedList = [...variantList];
     let notified = 0;
 
-    console.log(`\n👤 Checking ${customer.email} — ${variantList.length} variant(s)`);
+    console.log(`\n👤 ${customer.email} — watching ${variantList.length} variant(s)`);
 
     for (const variantGid of variantList) {
       const inStock = await checkVariantStock(variantGid);
@@ -170,34 +212,30 @@ async function runPoll() {
       if (inStock) {
         const details = await getVariantDetails(variantGid);
 
-        await fireFlowTrigger({
-          customer_id: customer.id,
-          customer_email: customer.email,
-          product_title: details.productTitle,
-          variant_title: details.variantTitle,
-          product_url: details.productUrl,
-          image_url: details.imageUrl,
-          variant_id: variantGid
-        });
+        try {
+          await sendRestockEmail({
+            email: customer.email,
+            productTitle: details.productTitle,
+            variantTitle: details.variantTitle,
+            productUrl: details.productUrl,
+            imageUrl: details.imageUrl
+          });
 
-        // Remove this variant from list immediately
-        updatedList = updatedList.filter(v => v !== variantGid);
-        notified++;
+          // Remove variant from list after notifying
+          updatedList = updatedList.filter(v => v !== variantGid);
+          notified++;
+        } catch (err) {
+          console.error(`❌ Email failed for ${customer.email}:`, err.message);
+        }
       }
     }
 
-    // Only update if something changed
     if (notified > 0) {
-      await updateCustomerMetafield(
-        customer.id,
-        customer.metafield.id,
-        updatedList
-      );
+      await updateCustomerMetafield(customer.id, customer.metafield.id, updatedList);
 
-      // Remove tag if no more variants waiting
       if (updatedList.length === 0) {
         await removeCustomerTag(customer.id, customer.tags);
-        console.log(`  ✅ ${customer.email} fully notified — cleaned up`);
+        console.log(`  🏷️ Tag removed — ${customer.email} fully notified`);
       }
     }
   }
@@ -205,19 +243,22 @@ async function runPoll() {
   console.log('\n✅ Poll complete\n');
 }
 
-// ─── Cron Schedule (every 2 hours) ───────────────────────────────────────────
+// ─── Cron: Every 2 Hours ──────────────────────────────────────────────────────
 cron.schedule('0 */2 * * *', runPoll);
 
-// ─── Manual Trigger Endpoint (for testing) ────────────────────────────────────
+// ─── Manual Test Endpoint ─────────────────────────────────────────────────────
 app.get('/run-poll', async (req, res) => {
   if (req.headers['x-app-secret'] !== APP_SECRET) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   await runPoll();
-  res.json({ status: 'Poll completed' });
+  res.json({ status: 'Poll completed ✅' });
 });
 
 // ─── Health Check ─────────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.json({ status: 'Back-in-stock monitor running ✅' }));
+app.get('/', (req, res) => res.json({ 
+  status: '🚀 Back-in-stock monitor running',
+  nextPoll: 'Every 2 hours'
+}));
 
 app.listen(3000, () => console.log('🚀 App running on port 3000'));
